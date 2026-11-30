@@ -10,54 +10,85 @@ import ServiceManagement
 
 // MARK: - Store
 
+/// One drop on the shelf. Dropping several files at once makes a stack that
+/// moves as one unit; dropping a single file makes a single item.
+struct ShelfEntry: Codable, Equatable {
+    var id = UUID()
+    var paths: [String]
+    var urls: [URL] { paths.map { URL(fileURLWithPath: $0) } }
+}
+
 final class ShelfStore {
     static let shared = ShelfStore()
-    private let key = "shelfItems"
-    private(set) var items: [URL] = []
+    private let key = "shelfEntries"
+    private(set) var entries: [ShelfEntry] = []
     var onChange: (() -> Void)?
 
+    var allURLs: [URL] { entries.flatMap { $0.urls } }
+    var fileCount: Int { entries.reduce(0) { $0 + $1.paths.count } }
+
     private init() {
-        let paths = UserDefaults.standard.stringArray(forKey: key) ?? []
-        items = paths.map { URL(fileURLWithPath: $0) }
-            .filter { FileManager.default.fileExists(atPath: $0.path) }
-    }
-
-    func add(_ urls: [URL]) {
-        var changed = false
-        for url in urls where !contains(url) {
-            items.append(url)
-            changed = true
+        let defaults = UserDefaults.standard
+        if let data = defaults.data(forKey: key),
+           let saved = try? JSONDecoder().decode([ShelfEntry].self, from: data) {
+            entries = saved
+        } else if let old = defaults.stringArray(forKey: "shelfItems") {
+            // Migrate from version 1, which kept a flat list of files.
+            entries = old.map { ShelfEntry(paths: [$0]) }
         }
-        if changed { save() }
+        dropMissing()
     }
 
-    func remove(_ url: URL) {
-        items.removeAll { Self.same($0, url) }
+    /// Adds one drop as one entry (a stack when it holds several files).
+    func add(_ urls: [URL]) {
+        let existing = Set(entries.flatMap { $0.paths })
+        var seen = Set<String>()
+        let paths = urls.map { $0.standardizedFileURL.path }
+            .filter { !existing.contains($0) && seen.insert($0).inserted }
+        guard !paths.isEmpty else { return }
+        entries.append(ShelfEntry(paths: paths))
+        save()
+    }
+
+    func remove(_ id: UUID) {
+        entries.removeAll { $0.id == id }
+        save()
+    }
+
+    /// Breaks a stack into separate single items, in place.
+    func split(_ id: UUID) {
+        guard let index = entries.firstIndex(where: { $0.id == id }),
+              entries[index].paths.count > 1 else { return }
+        let singles = entries[index].paths.map { ShelfEntry(paths: [$0]) }
+        entries.replaceSubrange(index...index, with: singles)
         save()
     }
 
     func clear() {
-        items.removeAll()
+        entries.removeAll()
         save()
     }
 
-    /// Drops items whose files were moved or deleted outside the shelf.
+    /// Drops files that were moved or deleted outside the shelf.
     func prune() {
-        let before = items.count
-        items = items.filter { FileManager.default.fileExists(atPath: $0.path) }
-        if items.count != before { save() }
+        if dropMissing() { save() }
     }
 
-    private func contains(_ url: URL) -> Bool {
-        items.contains { Self.same($0, url) }
-    }
-
-    private static func same(_ a: URL, _ b: URL) -> Bool {
-        a.standardizedFileURL.path == b.standardizedFileURL.path
+    @discardableResult
+    private func dropMissing() -> Bool {
+        let before = entries
+        entries = entries.compactMap { entry in
+            var entry = entry
+            entry.paths = entry.paths.filter { FileManager.default.fileExists(atPath: $0) }
+            return entry.paths.isEmpty ? nil : entry
+        }
+        return entries != before
     }
 
     private func save() {
-        UserDefaults.standard.set(items.map { $0.path }, forKey: key)
+        if let data = try? JSONEncoder().encode(entries) {
+            UserDefaults.standard.set(data, forKey: key)
+        }
         onChange?()
     }
 }
@@ -74,29 +105,69 @@ func fileIcon(_ url: URL, size: CGFloat) -> NSImage {
     return image
 }
 
-// MARK: - One file on the shelf (drag source)
+/// A single file's icon, or up to three icons fanned out for a stack.
+func entryIcon(_ urls: [URL], size: CGFloat) -> NSImage {
+    guard urls.count > 1 else { return fileIcon(urls[0], size: size) }
+    let count = min(urls.count, 3)
+    let side = size * 0.8
+    let step = (size - side) / CGFloat(count - 1)
+    let image = NSImage(size: NSSize(width: size, height: size))
+    image.lockFocus()
+    for i in 0..<count {
+        // Draw the back card first: up and to the right, then step down-left.
+        let offset = CGFloat(count - 1 - i) * step
+        NSWorkspace.shared.icon(forFile: urls[count - 1 - i].path)
+            .draw(in: NSRect(x: offset, y: offset, width: side, height: side))
+    }
+    image.unlockFocus()
+    return image
+}
 
-final class ItemView: NSView, NSDraggingSource {
-    let url: URL
+/// Round badge with the number of files in a stack.
+final class BadgeView: NSView {
+    var count = 0 { didSet { needsDisplay = true; isHidden = count < 2 } }
+
+    override func draw(_ dirtyRect: NSRect) {
+        NSColor.controlAccentColor.setFill()
+        NSBezierPath(ovalIn: bounds).fill()
+        let text = "\(count)" as NSString
+        let attributes: [NSAttributedString.Key: Any] = [
+            .font: NSFont.systemFont(ofSize: count > 99 ? 8 : 10, weight: .bold),
+            .foregroundColor: NSColor.white,
+        ]
+        let size = text.size(withAttributes: attributes)
+        text.draw(at: NSPoint(x: (bounds.width - size.width) / 2, y: (bounds.height - size.height) / 2),
+                  withAttributes: attributes)
+    }
+}
+
+// MARK: - One entry on the shelf: a file or a stack (drag source)
+
+final class EntryView: NSView, NSDraggingSource {
+    let entry: ShelfEntry
     private let iconView = NSImageView()
     private let label = NSTextField(labelWithString: "")
+    private let badge = BadgeView()
     private var mouseDownEvent: NSEvent?
     private var hovering = false { didSet { needsDisplay = true } }
 
     static let width: CGFloat = 96
     static let height: CGFloat = 80
 
-    init(url: URL) {
-        self.url = url
+    private var urls: [URL] { entry.urls }
+    private var isStack: Bool { entry.paths.count > 1 }
+
+    init(entry: ShelfEntry) {
+        self.entry = entry
         super.init(frame: .zero)
         translatesAutoresizingMaskIntoConstraints = false
-        toolTip = url.path
+        toolTip = entry.paths.joined(separator: "\n")
 
-        iconView.image = fileIcon(url, size: 52)
+        iconView.image = entryIcon(urls, size: 52)
         iconView.imageScaling = .scaleProportionallyUpOrDown
         iconView.translatesAutoresizingMaskIntoConstraints = false
 
-        label.stringValue = url.lastPathComponent
+        label.stringValue = isStack ? "\(entry.paths.count) files" : urls[0].lastPathComponent
         label.font = .systemFont(ofSize: 10, weight: .medium)
         label.alignment = .center
         label.lineBreakMode = .byTruncatingMiddle
@@ -104,8 +175,12 @@ final class ItemView: NSView, NSDraggingSource {
         label.textColor = .labelColor
         label.translatesAutoresizingMaskIntoConstraints = false
 
+        badge.count = entry.paths.count
+        badge.translatesAutoresizingMaskIntoConstraints = false
+
         addSubview(iconView)
         addSubview(label)
+        addSubview(badge)
         NSLayoutConstraint.activate([
             widthAnchor.constraint(equalToConstant: Self.width),
             heightAnchor.constraint(equalToConstant: Self.height),
@@ -116,14 +191,21 @@ final class ItemView: NSView, NSDraggingSource {
             label.topAnchor.constraint(equalTo: iconView.bottomAnchor, constant: 3),
             label.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 4),
             label.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -4),
+            badge.widthAnchor.constraint(equalToConstant: 20),
+            badge.heightAnchor.constraint(equalToConstant: 20),
+            badge.centerXAnchor.constraint(equalTo: iconView.trailingAnchor, constant: -2),
+            badge.centerYAnchor.constraint(equalTo: iconView.topAnchor, constant: 4),
         ])
 
         let m = NSMenu()
-        m.addItem(withTitle: "Open", action: #selector(openItem), keyEquivalent: "").target = self
-        m.addItem(withTitle: "Show in Finder", action: #selector(revealItem), keyEquivalent: "").target = self
-        m.addItem(withTitle: "Copy Path", action: #selector(copyPath), keyEquivalent: "").target = self
+        m.addItem(withTitle: isStack ? "Open All" : "Open", action: #selector(openItems), keyEquivalent: "").target = self
+        m.addItem(withTitle: "Show in Finder", action: #selector(revealItems), keyEquivalent: "").target = self
+        m.addItem(withTitle: isStack ? "Copy Paths" : "Copy Path", action: #selector(copyPaths), keyEquivalent: "").target = self
+        if isStack {
+            m.addItem(withTitle: "Split into Separate Files", action: #selector(splitStack), keyEquivalent: "").target = self
+        }
         m.addItem(.separator())
-        m.addItem(withTitle: "Remove from Shelf", action: #selector(removeItem), keyEquivalent: "").target = self
+        m.addItem(withTitle: "Remove from Shelf", action: #selector(removeEntry), keyEquivalent: "").target = self
         menu = m
 
         addTrackingArea(NSTrackingArea(rect: .zero,
@@ -149,7 +231,8 @@ final class ItemView: NSView, NSDraggingSource {
 
     override func mouseDown(with event: NSEvent) {
         if event.clickCount == 2 {
-            NSWorkspace.shared.open(url)
+            // A single file opens; a stack is shown in Finder.
+            if isStack { revealItems() } else { NSWorkspace.shared.open(urls[0]) }
             return
         }
         mouseDownEvent = event
@@ -164,10 +247,16 @@ final class ItemView: NSView, NSDraggingSource {
         guard hypot(dx, dy) > 3 else { return }
         mouseDownEvent = nil
 
-        let item = NSDraggingItem(pasteboardWriter: url as NSURL)
-        let frame = NSRect(x: (bounds.width - 52) / 2, y: bounds.height - 56, width: 52, height: 52)
-        item.setDraggingFrame(frame, contents: fileIcon(url, size: 52))
-        beginDraggingSession(with: [item], event: event, source: self)
+        // Every file in the entry goes out in one drag.
+        let base = NSRect(x: (bounds.width - 52) / 2, y: bounds.height - 56, width: 52, height: 52)
+        let items: [NSDraggingItem] = urls.enumerated().map { index, url in
+            let item = NSDraggingItem(pasteboardWriter: url as NSURL)
+            let offset = CGFloat(min(index, 4)) * 3
+            item.setDraggingFrame(base.offsetBy(dx: offset, dy: -offset), contents: fileIcon(url, size: 52))
+            return item
+        }
+        let session = beginDraggingSession(with: items, event: event, source: self)
+        session.draggingFormation = .stack
     }
 
     func draggingSession(_ session: NSDraggingSession,
@@ -179,19 +268,23 @@ final class ItemView: NSView, NSDraggingSource {
                          operation: NSDragOperation) {
         // Dropped somewhere that accepted it: take it off the shelf, like Yoink.
         guard operation != [] else { return }
-        let url = self.url
-        DispatchQueue.main.async { ShelfStore.shared.remove(url) }
+        let id = entry.id
+        DispatchQueue.main.async { ShelfStore.shared.remove(id) }
     }
 
-    @objc private func openItem() { NSWorkspace.shared.open(url) }
-    @objc private func revealItem() { NSWorkspace.shared.activateFileViewerSelecting([url]) }
-    @objc private func copyPath() {
+    @objc private func openItems() { urls.forEach { NSWorkspace.shared.open($0) } }
+    @objc private func revealItems() { NSWorkspace.shared.activateFileViewerSelecting(urls) }
+    @objc private func copyPaths() {
         NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(url.path, forType: .string)
+        NSPasteboard.general.setString(entry.paths.joined(separator: "\n"), forType: .string)
     }
-    @objc private func removeItem() {
-        let url = self.url
-        DispatchQueue.main.async { ShelfStore.shared.remove(url) }
+    @objc private func splitStack() {
+        let id = entry.id
+        DispatchQueue.main.async { ShelfStore.shared.split(id) }
+    }
+    @objc private func removeEntry() {
+        let id = entry.id
+        DispatchQueue.main.async { ShelfStore.shared.remove(id) }
     }
 }
 
@@ -258,7 +351,7 @@ final class HeaderView: NSView, NSDraggingSource {
         guard hypot(dx, dy) > 3 else { return }
         mouseDownEvent = nil
 
-        let urls = ShelfStore.shared.items
+        let urls = ShelfStore.shared.allURLs
         guard !urls.isEmpty else { return }
         let items: [NSDraggingItem] = urls.enumerated().map { index, url in
             let item = NSDraggingItem(pasteboardWriter: url as NSURL)
@@ -362,21 +455,21 @@ final class ShelfView: NSVisualEffectView {
             stack.removeArrangedSubview(view)
             view.removeFromSuperview()
         }
-        let items = ShelfStore.shared.items
-        for url in items { stack.addArrangedSubview(ItemView(url: url)) }
-        emptyLabel.isHidden = !items.isEmpty
-        header.update(count: items.count)
+        let store = ShelfStore.shared
+        for entry in store.entries { stack.addArrangedSubview(EntryView(entry: entry)) }
+        emptyLabel.isHidden = !store.entries.isEmpty
+        header.update(count: store.fileCount)
     }
 
     var preferredHeight: CGFloat {
-        let count = ShelfStore.shared.items.count
-        let content = CGFloat(count) * (ItemView.height + 4)
+        let count = ShelfStore.shared.entries.count
+        let content = CGFloat(count) * (EntryView.height + 4)
         return max(170, 4 + 28 + content + 10)
     }
 
     // Drops coming from the shelf itself are ignored.
     private func accepts(_ info: NSDraggingInfo) -> Bool {
-        if info.draggingSource is ItemView || info.draggingSource is HeaderView { return false }
+        if info.draggingSource is EntryView || info.draggingSource is HeaderView { return false }
         return info.draggingPasteboard.canReadObject(forClasses: [NSURL.self],
                                                      options: [.urlReadingFileURLsOnly: true])
     }
@@ -412,7 +505,8 @@ final class ShelfPanel: NSPanel {
                    styleMask: [.nonactivatingPanel, .borderless],
                    backing: .buffered, defer: false)
         isFloatingPanel = true
-        level = .floating
+        // Above normal and full-screen windows, on every desktop and full-screen space.
+        level = .statusBar
         collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
         backgroundColor = .clear
         isOpaque = false
@@ -479,7 +573,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             self?.globalMouseUp()
         }) { monitors.append(m) }
 
-        if !store.items.isEmpty { showShelf() }
+        // Switching desktops or into a full-screen app: bring the shelf back on top.
+        NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.activeSpaceDidChangeNotification, object: nil, queue: .main
+        ) { [weak self] _ in self?.spaceChanged() }
+
+        if !store.entries.isEmpty { showShelf() }
     }
 
     // MARK: Menu bar
@@ -578,15 +677,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         panel.setFrame(frame, display: true)
     }
 
+    private func spaceChanged() {
+        guard panel.isVisible, panel.alphaValue > 0.5 else { return }
+        panel.orderFrontRegardless()
+    }
+
     private func storeChanged() {
         shelfView.reload()
         if panel.isVisible { reposition() }
-        if store.items.isEmpty { hideSoonIfIdle() }
+        if store.entries.isEmpty { hideSoonIfIdle() }
     }
 
     private func hideSoonIfIdle() {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
-            guard let self = self, self.store.items.isEmpty,
+            guard let self = self, self.store.entries.isEmpty,
                   !self.showingForDrag, !self.pinnedOpen else { return }
             self.hideShelf()
         }
